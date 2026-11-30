@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
 from sqlalchemy import desc, select
 
 from control_plane.collector.log_ingest import log_ingest_loop
@@ -28,8 +29,14 @@ from control_plane.db.models import (
 )
 from control_plane.db.session import db_write_lock, get_session_factory, init_db
 from control_plane.detector.engine import detector_loop
-from control_plane.orchestrator.state_machine import TERMINAL_STATES, IncidentStateMachine
+from control_plane.orchestrator.state_machine import (
+    MAX_REMEDIATION_ATTEMPTS,
+    TERMINAL_STATES,
+    IncidentStateMachine,
+)
+from control_plane.policy.gate import CONFIRMATION_PHRASE
 from control_plane.scenarios.runner import get_active_scenario_id, reset_all, start_scenario
+from control_plane.schemas import IncidentState, RiskTier
 
 TERMINAL_STATE_VALUES = {s.value for s in TERMINAL_STATES}
 
@@ -395,6 +402,174 @@ async def api_incident_detail(
             for ap in approvals
         ],
     }
+
+
+class ApproveRequest(BaseModel):
+    approver: str
+    confirmation_phrase: str | None = None
+
+
+class RejectRequest(BaseModel):
+    approver: str
+    reason: str
+
+
+@app.post("/api/incidents/{incident_id}/approve")
+async def api_approve_incident(
+    incident_id: int,
+    payload: ApproveRequest,
+    authorization: str | None = Header(default=None),
+) -> dict[str, str]:
+    _check_auth(authorization)
+    now = datetime.now(UTC).isoformat()
+    session_factory = get_session_factory()
+
+    async with db_write_lock:
+        async with session_factory() as session:
+            inc = await session.get(IncidentRecord, incident_id)
+            if inc is None:
+                raise HTTPException(status_code=404, detail="Incident not found")
+            if inc.state != IncidentState.AWAITING_APPROVAL.value:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Incident is in state {inc.state}, expected AWAITING_APPROVAL",
+                )
+
+            action = (
+                (
+                    await session.execute(
+                        select(ActionRecord)
+                        .where(
+                            ActionRecord.incident_id == incident_id,
+                            ActionRecord.status.in_(("proposed", "shadow_passed")),
+                        )
+                        .order_by(desc(ActionRecord.id))
+                        .limit(1)
+                    )
+                )
+                .scalars()
+                .first()
+            )
+            if action is None:
+                raise HTTPException(status_code=404, detail="No pending action found")
+
+            if (
+                action.risk == RiskTier.high.value
+                and payload.confirmation_phrase != CONFIRMATION_PHRASE
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"High-risk action requires confirmation_phrase={CONFIRMATION_PHRASE!r}",
+                )
+
+            action.status = "approved"
+            session.add(
+                ApprovalRecord(
+                    action_id=action.id,
+                    decision="approved",
+                    approver=payload.approver,
+                    reason=None,
+                    ts=now,
+                )
+            )
+            inc.state = IncidentState.REMEDIATING.value
+            session.add(
+                IncidentEventRecord(
+                    incident_id=incident_id,
+                    ts=now,
+                    actor=payload.approver,
+                    type="state_transition",
+                    payload_json=json.dumps(
+                        {
+                            "state": IncidentState.REMEDIATING.value,
+                            "reason": f"Approved by {payload.approver}",
+                        }
+                    ),
+                )
+            )
+            await session.commit()
+
+    return {"state": IncidentState.REMEDIATING.value}
+
+
+@app.post("/api/incidents/{incident_id}/reject")
+async def api_reject_incident(
+    incident_id: int,
+    payload: RejectRequest,
+    authorization: str | None = Header(default=None),
+) -> dict[str, str]:
+    _check_auth(authorization)
+    now = datetime.now(UTC).isoformat()
+    session_factory = get_session_factory()
+
+    async with db_write_lock:
+        async with session_factory() as session:
+            inc = await session.get(IncidentRecord, incident_id)
+            if inc is None:
+                raise HTTPException(status_code=404, detail="Incident not found")
+            if inc.state != IncidentState.AWAITING_APPROVAL.value:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Incident is in state {inc.state}, expected AWAITING_APPROVAL",
+                )
+
+            action = (
+                (
+                    await session.execute(
+                        select(ActionRecord)
+                        .where(
+                            ActionRecord.incident_id == incident_id,
+                            ActionRecord.status.in_(("proposed", "shadow_passed")),
+                        )
+                        .order_by(desc(ActionRecord.id))
+                        .limit(1)
+                    )
+                )
+                .scalars()
+                .first()
+            )
+            if action is not None:
+                action.status = "rejected"
+                session.add(
+                    ApprovalRecord(
+                        action_id=action.id,
+                        decision="rejected",
+                        approver=payload.approver,
+                        reason=payload.reason,
+                        ts=now,
+                    )
+                )
+                hashes = json.loads(inc.tried_action_hashes_json)
+                if action.action_hash not in hashes:
+                    hashes.append(action.action_hash)
+                inc.tried_action_hashes_json = json.dumps(hashes)
+
+            inc.attempt_count += 1
+            next_state = (
+                IncidentState.ESCALATED
+                if inc.attempt_count >= MAX_REMEDIATION_ATTEMPTS
+                else IncidentState.PLANNING
+            )
+            inc.state = next_state.value
+            if next_state == IncidentState.ESCALATED and inc.resolved_at is None:
+                inc.resolved_at = now
+            session.add(
+                IncidentEventRecord(
+                    incident_id=incident_id,
+                    ts=now,
+                    actor=payload.approver,
+                    type="state_transition",
+                    payload_json=json.dumps(
+                        {
+                            "state": next_state.value,
+                            "reason": f"Rejected by {payload.approver}: {payload.reason}",
+                        }
+                    ),
+                )
+            )
+            await session.commit()
+
+    return {"state": next_state.value}
 
 
 @app.get("/api/incidents/{incident_id}/stream")

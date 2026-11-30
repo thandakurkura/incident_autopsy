@@ -4,28 +4,37 @@ import json
 import logging
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import desc, select
 
 from control_plane.agents.investigator import Investigator
+from control_plane.agents.planner import Planner, compute_action_hash
 from control_plane.config import get_settings
 from control_plane.db.models import (
     ActionRecord,
+    DeploymentRecord,
     EvidenceRecord,
     HypothesisRecord,
     IncidentEventRecord,
     IncidentRecord,
+    MetricRecord,
     SystemState,
 )
 from control_plane.db.session import db_write_lock, get_session_factory
+from control_plane.env_controller.controller import EnvController
+from control_plane.executor.runner import Executor, KillSwitchActiveError
 from control_plane.llm.client import LLMClient
+from control_plane.policy.gate import PolicyGate
 from control_plane.schemas import (
+    ActionProposal,
     ActionType,
     CitationItem,
     HypothesisCategory,
     HypothesisDraft,
     HypothesisStatus,
     IncidentState,
+    PolicyVerdict,
 )
+from control_plane.validator.checker import Validator
 from control_plane.verifier.evidence_verifier import EvidenceVerifier
 
 logger = logging.getLogger("control_plane.orchestrator")
@@ -47,10 +56,19 @@ class IncidentStateMachine:
         self,
         llm_client: LLMClient | None = None,
         database_url: str | None = None,
+        validator: Validator | None = None,
+        executor: Executor | None = None,
+        env_controller: EnvController | None = None,
     ) -> None:
         self.database_url = database_url
         self.llm_client = llm_client or LLMClient(database_url=database_url)
         self.investigator = Investigator(llm_client=self.llm_client, database_url=database_url)
+        self.planner = Planner(llm_client=self.llm_client, database_url=database_url)
+        self.env_controller = env_controller or EnvController(database_url=database_url)
+        self.executor = executor or Executor(
+            env_controller=self.env_controller, database_url=database_url
+        )
+        self.validator = validator or Validator(database_url=database_url)
 
     async def _is_kill_switch_active(self) -> bool:
         session_factory = get_session_factory(self.database_url)
@@ -114,6 +132,49 @@ class IncidentStateMachine:
                 )
                 await session.commit()
 
+    async def _build_policy_context(self, service: str) -> dict:
+        session_factory = get_session_factory(self.database_url)
+        async with session_factory() as session:
+            dep_rows = (
+                (
+                    await session.execute(
+                        select(DeploymentRecord).where(DeploymentRecord.service == service)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            versions = {d.version for d in dep_rows}
+
+            metrics_map: dict[str, float] = {}
+            metric_keys = (
+                "error_rate",
+                "p95_ms",
+                "memory_mb",
+                "pool_in_use",
+                "pool_size",
+                "replicas",
+            )
+            for key in metric_keys:
+                val = (
+                    await session.execute(
+                        select(MetricRecord.value)
+                        .where(MetricRecord.service == service, MetricRecord.name == key)
+                        .order_by(desc(MetricRecord.id))
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if val is not None:
+                    metrics_map[key] = float(val)
+
+        current_replicas = int(metrics_map.get("replicas", 1))
+        return {
+            "known_services": {"payment-api", "fraud-svc", "ledger-db"},
+            "deployment_versions": {service: versions},
+            "current_replicas": {service: current_replicas},
+            "current_metrics": {service: metrics_map},
+        }
+
     async def step(self, incident_id: int) -> IncidentState:
         """Advance an incident by one persisted state idempotently."""
         session_factory = get_session_factory(self.database_url)
@@ -126,6 +187,7 @@ class IncidentStateMachine:
             summary = inc.summary
             scenario_id = inc.scenario_id
             attempt_count = inc.attempt_count
+            tried_hashes: list[str] = json.loads(inc.tried_action_hashes_json)
 
         if current in TERMINAL_STATES:
             return current
@@ -184,9 +246,7 @@ class IncidentStateMachine:
                     for idx, hyp in enumerate(verified, start=1):
                         hyp_pk = f"{incident_id}:{hyp.id}"
                         existing = await session.get(HypothesisRecord, hyp_pk)
-                        citations_json = json.dumps(
-                            [c.model_dump() for c in hyp.citations]
-                        )
+                        citations_json = json.dumps([c.model_dump() for c in hyp.citations])
                         refuting_json = json.dumps(hyp.refuting_evidence_ids)
                         if existing is None:
                             session.add(
@@ -319,22 +379,112 @@ class IncidentStateMachine:
             )
 
         if current == IncidentState.PLANNING:
-            if get_settings().dry_run:
+            async with session_factory() as session:
+                hyp_rows = (
+                    (
+                        await session.execute(
+                            select(HypothesisRecord)
+                            .where(HypothesisRecord.incident_id == incident_id)
+                            .order_by(HypothesisRecord.rank)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            drafts = [
+                HypothesisDraft(
+                    id=h.id.split(":", 1)[-1],
+                    title=h.title,
+                    category=HypothesisCategory(h.category),
+                    status=HypothesisStatus(h.status),
+                    confidence=float(h.confidence),
+                    citations=[CitationItem(**c) for c in json.loads(h.citations_json)],
+                    refuting_evidence_ids=json.loads(h.refuting_ids_json),
+                    reasoning=h.reasoning,
+                    suggested_action_type=ActionType(h.suggested_action_type),
+                )
+                for h in hyp_rows
+            ]
+            context = await self._build_policy_context(service)
+            versions = sorted(context["deployment_versions"].get(service, set()))
+
+            try:
+                plan_out = await self.planner.plan(
+                    service=service,
+                    hypotheses=drafts,
+                    deployment_versions=versions,
+                    tried_action_hashes=tried_hashes,
+                    scenario_id=scenario_id,
+                    step_index=attempt_count,
+                )
+            except Exception as exc:
+                return await self._transition(
+                    incident_id,
+                    IncidentState.ESCALATED,
+                    actor="planner",
+                    reason=f"Planner failed: {exc}",
+                )
+
+            chosen: ActionProposal | None = None
+            chosen_policy = None
+            for candidate in (plan_out.primary, plan_out.fallback):
+                cand_hash = compute_action_hash(candidate)
+                if cand_hash in tried_hashes:
+                    continue
+                policy = PolicyGate.evaluate(candidate, context)
                 async with db_write_lock:
                     async with session_factory() as session:
                         session.add(
                             ActionRecord(
                                 incident_id=incident_id,
-                                type=ActionType.escalate.value,
-                                params_json=json.dumps({"service": service}),
-                                action_hash=f"dryrun-{incident_id}",
-                                risk="low",
-                                policy_decision="allow",
-                                policy_reason="DRY_RUN=1 bypass",
-                                status="dry_run",
+                                type=candidate.action_type.value,
+                                params_json=candidate.model_dump_json(),
+                                action_hash=cand_hash,
+                                risk=policy.risk.value,
+                                policy_decision=policy.decision.value,
+                                policy_reason=policy.reason,
+                                status=(
+                                    "proposed"
+                                    if policy.decision == PolicyVerdict.allow
+                                    else "denied"
+                                ),
                                 previous_config_json=None,
                             )
                         )
+                        await session.commit()
+                if policy.decision == PolicyVerdict.allow:
+                    chosen = candidate
+                    chosen_policy = policy
+                    break
+
+            if chosen is None or chosen_policy is None:
+                return await self._transition(
+                    incident_id,
+                    IncidentState.ESCALATED,
+                    actor="policy_gate",
+                    reason="All proposed actions denied by PolicyGate or blacklisted",
+                )
+
+            if get_settings().dry_run:
+                async with db_write_lock:
+                    async with session_factory() as session:
+                        latest = (
+                            (
+                                await session.execute(
+                                    select(ActionRecord)
+                                    .where(
+                                        ActionRecord.incident_id == incident_id,
+                                        ActionRecord.status == "proposed",
+                                    )
+                                    .order_by(desc(ActionRecord.id))
+                                    .limit(1)
+                                )
+                            )
+                            .scalars()
+                            .first()
+                        )
+                        if latest is not None:
+                            latest.status = "dry_run"
                         await session.commit()
                 return await self._transition(
                     incident_id,
@@ -342,11 +492,12 @@ class IncidentStateMachine:
                     actor="executor",
                     reason="DRY_RUN=1 enabled; recorded intended action without execution",
                 )
+
             return await self._transition(
                 incident_id,
                 IncidentState.SHADOW_TESTING,
                 actor="planner",
-                reason="Planned remediation candidate",
+                reason=f"Proposed {chosen.action_type.value} on {chosen.service}",
             )
 
         if current == IncidentState.SHADOW_TESTING:
@@ -361,7 +512,44 @@ class IncidentStateMachine:
             return IncidentState.AWAITING_APPROVAL
 
         if current == IncidentState.REMEDIATING:
-            if get_settings().dry_run:
+            async with session_factory() as session:
+                action = (
+                    (
+                        await session.execute(
+                            select(ActionRecord)
+                            .where(
+                                ActionRecord.incident_id == incident_id,
+                                ActionRecord.status.in_(
+                                    ("approved", "shadow_passed", "proposed")
+                                ),
+                            )
+                            .order_by(desc(ActionRecord.id))
+                            .limit(1)
+                        )
+                    )
+                    .scalars()
+                    .first()
+                )
+            if action is None:
+                return await self._transition(
+                    incident_id,
+                    IncidentState.ESCALATED,
+                    actor="executor",
+                    reason="No executable action found",
+                )
+
+            try:
+                executed = await self.executor.execute(action.id)
+            except KillSwitchActiveError:
+                await self._record_event(
+                    incident_id,
+                    actor="kill_switch",
+                    event_type="kill_switch_halt",
+                    payload={"state": current.value, "reason": "Kill switch active"},
+                )
+                return current
+
+            if executed.status == "dry_run":
                 return await self._transition(
                     incident_id,
                     IncidentState.DRY_RUN_COMPLETE,
@@ -372,15 +560,69 @@ class IncidentStateMachine:
                 incident_id,
                 IncidentState.VALIDATING,
                 actor="executor",
-                reason="Remediation applied; validating recovery",
+                reason=f"Executed action {executed.id} ({executed.type})",
             )
 
         if current == IncidentState.VALIDATING:
+            healthy = await self.validator.validate_service(service)
+            if healthy:
+                return await self._transition(
+                    incident_id,
+                    IncidentState.RESOLVED,
+                    actor="validator",
+                    reason="Service metrics recovered within baseline thresholds",
+                )
+
+            # Validation failed: undo previous_config_json and apply Retry Gate.
+            async with session_factory() as session:
+                executed = (
+                    (
+                        await session.execute(
+                            select(ActionRecord)
+                            .where(
+                                ActionRecord.incident_id == incident_id,
+                                ActionRecord.status == "executed",
+                            )
+                            .order_by(desc(ActionRecord.id))
+                            .limit(1)
+                        )
+                    )
+                    .scalars()
+                    .first()
+                )
+
+            if executed is not None and executed.previous_config_json:
+                prev_cfg = json.loads(executed.previous_config_json)
+                await self.env_controller.undo_action(service, prev_cfg)
+
+            async with db_write_lock:
+                async with session_factory() as session:
+                    inc = await session.get(IncidentRecord, incident_id)
+                    if inc is not None:
+                        inc.attempt_count += 1
+                        hashes = json.loads(inc.tried_action_hashes_json)
+                        if executed is not None and executed.action_hash not in hashes:
+                            hashes.append(executed.action_hash)
+                        inc.tried_action_hashes_json = json.dumps(hashes)
+                        new_attempts = inc.attempt_count
+                    else:
+                        new_attempts = MAX_REMEDIATION_ATTEMPTS
+                    if executed is not None:
+                        act = await session.get(ActionRecord, executed.id)
+                        if act is not None:
+                            act.status = "undone"
+                    await session.commit()
+
+            next_state = (
+                IncidentState.ESCALATED
+                if new_attempts >= MAX_REMEDIATION_ATTEMPTS
+                else IncidentState.PLANNING
+            )
             return await self._transition(
                 incident_id,
-                IncidentState.RESOLVED,
+                next_state,
                 actor="validator",
-                reason="Service metrics recovered within baseline thresholds",
+                reason="Validation failed; rolled back previous config and updated Retry Gate",
             )
 
         return current
