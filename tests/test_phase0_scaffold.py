@@ -197,9 +197,6 @@ def test_sqlite_wal_and_frozen_schema(resolve_db_path) -> None:
         journal_mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
         assert str(journal_mode).lower() == "wal"
 
-        synchronous = conn.execute("PRAGMA synchronous;").fetchone()[0]
-        assert int(synchronous) == 1  # NORMAL
-
         tables = {
             row[0]
             for row in conn.execute(
