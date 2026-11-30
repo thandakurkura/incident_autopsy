@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -43,6 +44,37 @@ from control_plane.scenarios.runner import get_active_scenario_id, reset_all, st
 from control_plane.schemas import IncidentState, RiskTier
 
 TERMINAL_STATE_VALUES = {s.value for s in TERMINAL_STATES}
+_ORCHESTRATOR_SKIP_STATES = TERMINAL_STATE_VALUES | {IncidentState.AWAITING_APPROVAL.value}
+_logger = logging.getLogger("control_plane.main")
+
+
+async def _orchestrator_loop(stop_event: asyncio.Event) -> None:
+    state_machine = IncidentStateMachine()
+    session_factory = get_session_factory()
+    while not stop_event.is_set():
+        try:
+            async with session_factory() as session:
+                active = (
+                    (
+                        await session.execute(
+                            select(IncidentRecord).where(
+                                IncidentRecord.state.not_in(_ORCHESTRATOR_SKIP_STATES)
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            for inc in active:
+                if stop_event.is_set():
+                    break
+                try:
+                    await state_machine.step(inc.id)
+                except Exception as exc:
+                    _logger.warning("Orchestrator step failed for incident %s: %s", inc.id, exc)
+        except Exception as exc:
+            _logger.warning("Orchestrator loop error: %s", exc)
+        await asyncio.sleep(1.0)
 
 
 def _check_auth(authorization: str | None, token_param: str | None = None) -> None:
@@ -87,6 +119,7 @@ async def lifespan(_app: FastAPI):
         asyncio.create_task(
             detector_loop(get_scenario_id=get_active_scenario_id, stop_event=stop_event)
         ),
+        asyncio.create_task(_orchestrator_loop(stop_event=stop_event)),
     ]
     try:
         yield
