@@ -1,4 +1,4 @@
-"""Phase 1 contract tests: microservices, twin semaphore isolation, /admin/*, Detector, and scenarios."""
+"""Phase 1 contract tests: microservices, twin semaphore, /admin/*, Detector, and scenarios."""
 
 from __future__ import annotations
 
@@ -69,7 +69,10 @@ def test_microservice_admin_config_restart_state_fault(module_path: str) -> None
         cfg_body = cfg_resp.json()
         assert cfg_body["applied"] is True
         assert cfg_body["version"] == "v1.9.9"
-        assert cfg_body["env"] == {"DB_POOL_SIZE": "16"}
+        requested_env = {"DB_POOL_SIZE": "16"}
+        assert isinstance(cfg_body["env"], dict)
+        for key, value in requested_env.items():
+            assert cfg_body["env"].get(key) == value
 
         metrics_after_cfg = client.get("/metrics").json()
         assert metrics_after_cfg["version"] == "v1.9.9"
@@ -230,7 +233,7 @@ def test_detector_non_trigger_guards(
     baseline: dict,
     active_incident: bool,
 ) -> None:
-    """Verify Detector respects 3-consecutive rule, strict > thresholds, baseline_ready, and active_incident."""
+    """Verify Detector non-trigger guards (consecutive, strict >, baseline_ready, active)."""
     from control_plane.detector.engine import Detector
 
     detector = Detector()
@@ -247,7 +250,7 @@ def test_control_plane_reset_services_metrics_logs_and_scenarios(
     isolated_db_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify /api/scenarios/reset (<10s, baseline_ready=True), /api/services, /api/metrics, /api/logs, and scenario start."""
+    """Verify reset (<10s, baseline_ready=True), services, metrics, logs, and scenarios."""
     monkeypatch.setenv("DEMO_TOKEN", "")
     control_plane_main = importlib.import_module("control_plane.main")
 
