@@ -1,11 +1,11 @@
 """Frozen Pydantic v2 schemas and enums (docs/design_doc.md Section 3)."""
 
-from enum import Enum
+from enum import StrEnum
 
 from pydantic import BaseModel
 
 
-class IncidentState(str, Enum):
+class IncidentState(StrEnum):
     DETECTED = "DETECTED"
     INVESTIGATING = "INVESTIGATING"
     VERIFYING = "VERIFYING"
@@ -21,7 +21,7 @@ class IncidentState(str, Enum):
     ESCALATED = "ESCALATED"
 
 
-class HypothesisCategory(str, Enum):
+class HypothesisCategory(StrEnum):
     bad_deploy = "bad_deploy"
     config_change = "config_change"
     dependency_slow = "dependency_slow"
@@ -30,19 +30,19 @@ class HypothesisCategory(str, Enum):
     unknown = "unknown"
 
 
-class HypothesisStatus(str, Enum):
+class HypothesisStatus(StrEnum):
     supported = "supported"
     refuted = "refuted"
     untested = "untested"
 
 
-class SkepticVerdict(str, Enum):
+class SkepticVerdict(StrEnum):
     upheld = "upheld"
     weakened = "weakened"
     refuted = "refuted"
 
 
-class ActionType(str, Enum):
+class ActionType(StrEnum):
     rollback = "rollback"
     restart = "restart"
     scale = "scale"
@@ -50,13 +50,13 @@ class ActionType(str, Enum):
     escalate = "escalate"
 
 
-class RiskTier(str, Enum):
+class RiskTier(StrEnum):
     low = "low"
     medium = "medium"
     high = "high"
 
 
-class PolicyVerdict(str, Enum):
+class PolicyVerdict(StrEnum):
     allow = "allow"
     deny = "deny"
 

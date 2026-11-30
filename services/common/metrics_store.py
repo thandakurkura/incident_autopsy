@@ -1,8 +1,8 @@
 """In-memory rolling metrics container for simulated microservices."""
 
+import time
 from collections import deque
 from dataclasses import dataclass, field
-import time
 
 
 @dataclass

@@ -1,8 +1,8 @@
 """Shared FastAPI application factory and admin endpoints for simulated microservices."""
 
+import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
-import os
 
 from fastapi import FastAPI
 from pydantic import BaseModel

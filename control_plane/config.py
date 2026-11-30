@@ -1,7 +1,5 @@
 """Configuration settings loaded from environment variables."""
 
-from functools import lru_cache
-
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -30,7 +28,6 @@ class Settings(BaseSettings):
     payment_shadow_url: str = "http://localhost:8005"
 
 
-@lru_cache(maxsize=1)
 def get_settings() -> Settings:
-    """Return cached application settings."""
+    """Return fresh application settings from the current environment."""
     return Settings()

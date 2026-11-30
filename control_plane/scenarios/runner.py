@@ -1,7 +1,8 @@
 """Scenario fault injection and reset orchestration for Phase 1."""
 
-from datetime import UTC, datetime
+import asyncio
 import json
+from datetime import UTC, datetime
 
 import httpx
 from sqlalchemy import delete, select
@@ -34,7 +35,9 @@ def get_active_scenario_id() -> str | None:
     return _ACTIVE_SCENARIO_ID
 
 
-async def _post_best_effort(client: httpx.AsyncClient, url: str, payload: dict | None = None) -> None:
+async def _post_best_effort(
+    client: httpx.AsyncClient, url: str, payload: dict | None = None
+) -> None:
     try:
         if payload is None:
             await client.post(url)
@@ -44,6 +47,20 @@ async def _post_best_effort(client: httpx.AsyncClient, url: str, payload: dict |
         pass
 
 
+async def _reset_payment_service(client: httpx.AsyncClient, base_url: str) -> None:
+    await _post_best_effort(
+        client,
+        f"{base_url}/admin/fault",
+        {"fault_type": "none", "params": {}},
+    )
+    await _post_best_effort(
+        client,
+        f"{base_url}/admin/config",
+        {"version": "v1.3.2", "env": HEALTHY_PAYMENT_ENV},
+    )
+    await _post_best_effort(client, f"{base_url}/admin/restart")
+
+
 async def reset_all(database_url: str | None = None) -> dict:
     """Reset all services, clear faults/incidents, and seed frozen healthy baselines (<10s)."""
     global _ACTIVE_SCENARIO_ID
@@ -51,35 +68,26 @@ async def reset_all(database_url: str | None = None) -> dict:
     reset_log_cursors()
 
     settings = get_settings()
-    async with httpx.AsyncClient(timeout=2.0) as client:
-        for svc_url in (
-            settings.payment_api_url,
-            settings.fraud_svc_url,
-            settings.ledger_db_url,
-            settings.payment_shadow_url,
-        ):
-            await _post_best_effort(
+    async with httpx.AsyncClient(timeout=httpx.Timeout(0.5)) as client:
+        await asyncio.gather(
+            _post_best_effort(
                 client,
-                f"{svc_url}/admin/fault",
+                f"{settings.fraud_svc_url}/admin/fault",
                 {"fault_type": "none", "params": {}},
-            )
-
-        await _post_best_effort(
-            client,
-            f"{settings.payment_api_url}/admin/config",
-            {"version": "v1.3.2", "env": HEALTHY_PAYMENT_ENV},
-        )
-        await _post_best_effort(client, f"{settings.payment_api_url}/admin/restart")
-        await _post_best_effort(
-            client,
-            f"{settings.payment_shadow_url}/admin/config",
-            {"version": "v1.3.2", "env": HEALTHY_PAYMENT_ENV},
-        )
-        await _post_best_effort(client, f"{settings.payment_shadow_url}/admin/restart")
-        await _post_best_effort(
-            client,
-            f"{settings.loadgen_url}/admin/load",
-            {"rps": 5, "duration_sec": None},
+            ),
+            _post_best_effort(
+                client,
+                f"{settings.ledger_db_url}/admin/fault",
+                {"fault_type": "none", "params": {}},
+            ),
+            _reset_payment_service(client, settings.payment_api_url),
+            _reset_payment_service(client, settings.payment_shadow_url),
+            _post_best_effort(
+                client,
+                f"{settings.loadgen_url}/admin/load",
+                {"rps": 5, "duration_sec": None},
+            ),
+            return_exceptions=True,
         )
 
     now = datetime.now(UTC).isoformat()

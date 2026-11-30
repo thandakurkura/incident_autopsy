@@ -1,11 +1,11 @@
 """Structured logging utilities and in-memory log buffer for simulated microservices."""
 
-from collections import deque
-from dataclasses import dataclass, field
-from datetime import UTC, datetime
 import json
 import logging
 import uuid
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 
 
 def get_service_logger(service_name: str) -> logging.Logger:

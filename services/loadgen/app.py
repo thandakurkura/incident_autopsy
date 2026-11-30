@@ -1,13 +1,13 @@
 """FastAPI application for loadgen with /admin/load synthetic traffic generator."""
 
 import asyncio
-from contextlib import asynccontextmanager
 import os
 import time
+from contextlib import asynccontextmanager
 
+import httpx
 from fastapi import FastAPI
 from pydantic import BaseModel
-import httpx
 
 from services.common.app_factory import create_service_app
 

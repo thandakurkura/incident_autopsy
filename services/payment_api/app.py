@@ -1,15 +1,15 @@
 """FastAPI application for payment-api with pool multiplier, ring buffer, and fault modes."""
 
 import asyncio
-from collections import deque
-from contextlib import asynccontextmanager
-from datetime import UTC, datetime
 import os
 import time
 import uuid
+from collections import deque
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 
-from fastapi import HTTPException, Request
 import httpx
+from fastapi import HTTPException, Request
 
 from services.common.app_factory import ServiceRuntime, create_service_app, is_shadow_request
 

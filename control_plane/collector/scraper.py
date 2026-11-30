@@ -1,8 +1,8 @@
 """Periodic metric scraper pulling /metrics from simulated services into SQLite."""
 
 import asyncio
-from datetime import UTC, datetime
 import logging
+from datetime import UTC, datetime
 
 import httpx
 from sqlalchemy import select
@@ -117,7 +117,7 @@ async def scrape_once(
                     )
                 else:
                     svc_row.status = status
-                    # Frozen baseline protection: never update baselines during errors or active incident.
+                    # Frozen baseline protection: skip update during errors or active incident.
                     if (
                         err <= 0.02
                         and svc_name not in active_services

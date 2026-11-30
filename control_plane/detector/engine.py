@@ -1,9 +1,9 @@
 """Deterministic rolling-window anomaly detector (docs/design_doc.md Section 4.3)."""
 
 import asyncio
-from datetime import UTC, datetime
 import json
 import logging
+from datetime import UTC, datetime
 
 from sqlalchemy import desc, select
 
