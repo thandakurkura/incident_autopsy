@@ -12,7 +12,6 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from control_plane.llm.client import LLMClient
 from control_plane.llm.replay_adapter import ReplayAdapter
 from control_plane.orchestrator.state_machine import IncidentStateMachine
 from control_plane.schemas import (
@@ -165,7 +164,7 @@ async def test_replay_adapter_deterministic_lookup(
         conn.close()
 
     adapter = ReplayAdapter()
-    assert isinstance(adapter, LLMClient)
+    assert callable(getattr(adapter, "complete_json", None))
     result = await adapter.complete_json(
         agent="investigator",
         system="sys",
