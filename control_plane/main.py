@@ -17,12 +17,14 @@ from control_plane.config import get_settings
 from control_plane.db.models import (
     ActionRecord,
     ApprovalRecord,
+    EvalRunRecord,
     EvidenceRecord,
     HypothesisRecord,
     IncidentEventRecord,
     IncidentRecord,
     LogRecord,
     MetricRecord,
+    PostmortemRecord,
     ServiceRecord,
     ShadowTestRecord,
     SystemState,
@@ -686,3 +688,56 @@ async def api_debug_state(
         "DRY_RUN": settings.dry_run,
         "REPLAY_MODE": settings.replay_mode,
     }
+
+
+@app.get("/api/incidents/{incident_id}/postmortem")
+async def api_incident_postmortem(
+    incident_id: int,
+    authorization: str | None = Header(default=None),
+) -> dict[str, int | str]:
+    _check_auth(authorization)
+    session_factory = get_session_factory()
+    async with session_factory() as session:
+        pm = (
+            await session.execute(
+                select(PostmortemRecord).where(PostmortemRecord.incident_id == incident_id)
+            )
+        ).scalar_one_or_none()
+        if pm is None:
+            raise HTTPException(status_code=404, detail="Postmortem not ready")
+        return {"incident_id": incident_id, "markdown": pm.markdown}
+
+
+class EvalRunRequest(BaseModel):
+    runs: int = 3
+    scenarios: list[str] = ["all"]
+
+
+@app.post("/api/eval/run", status_code=202)
+async def api_eval_run(
+    payload: EvalRunRequest,
+    authorization: str | None = Header(default=None),
+) -> dict[str, str]:
+    _check_auth(authorization)
+    from eval.run import run_eval
+
+    asyncio.create_task(run_eval(runs=payload.runs, scenarios=payload.scenarios))
+    return {"status": "started"}
+
+
+@app.get("/api/eval/results")
+async def api_eval_results(
+    authorization: str | None = Header(default=None),
+) -> dict:
+    _check_auth(authorization)
+    from eval.run import RESULTS_JSON_PATH
+
+    if RESULTS_JSON_PATH.exists():
+        data = json.loads(RESULTS_JSON_PATH.read_text(encoding="utf-8"))
+        return {"runs": data.get("runs", []), "summary": data.get("summary", {})}
+
+    session_factory = get_session_factory()
+    async with session_factory() as session:
+        rows = (await session.execute(select(EvalRunRecord))).scalars().all()
+    parsed = [json.loads(r.metrics_json) for r in rows]
+    return {"runs": parsed, "summary": {}}

@@ -102,3 +102,7 @@ async def init_db(database_url: str | None = None) -> None:
                         session.add(RunbookRecord(topic=topic, title=title, content=content))
 
             await session.commit()
+
+    from control_plane.llm.golden import seed_golden_recordings
+
+    await seed_golden_recordings(database_url=database_url)

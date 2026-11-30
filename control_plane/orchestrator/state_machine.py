@@ -25,6 +25,7 @@ from control_plane.env_controller.controller import EnvController
 from control_plane.executor.runner import Executor, KillSwitchActiveError
 from control_plane.llm.client import LLMClient
 from control_plane.policy.gate import PolicyGate
+from control_plane.postmortem.builder import PostmortemBuilder
 from control_plane.schemas import (
     ActionProposal,
     ActionType,
@@ -45,7 +46,6 @@ logger = logging.getLogger("control_plane.orchestrator")
 MAX_REMEDIATION_ATTEMPTS = 2
 
 TERMINAL_STATES = {
-    IncidentState.RESOLVED,
     IncidentState.POSTMORTEM_READY,
     IncidentState.DRY_RUN_COMPLETE,
     IncidentState.ESCALATED,
@@ -77,6 +77,9 @@ class IncidentStateMachine:
             env_controller=self.env_controller, database_url=database_url
         )
         self.validator = validator or Validator(database_url=database_url)
+        self.postmortem_builder = PostmortemBuilder(
+            llm_client=self.llm_client, database_url=database_url
+        )
 
     async def _is_kill_switch_active(self) -> bool:
         session_factory = get_session_factory(self.database_url)
@@ -813,6 +816,15 @@ class IncidentStateMachine:
                 next_state,
                 actor="validator",
                 reason="Validation failed; rolled back previous config and updated Retry Gate",
+            )
+
+        if current == IncidentState.RESOLVED:
+            await self.postmortem_builder.build(incident_id)
+            return await self._transition(
+                incident_id,
+                IncidentState.POSTMORTEM_READY,
+                actor="reporter",
+                reason="Postmortem generated",
             )
 
         return current

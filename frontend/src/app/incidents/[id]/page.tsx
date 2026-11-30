@@ -155,9 +155,19 @@ export default function WarRoomPage() {
           </h1>
           <p className="text-sm text-slate-400">{detail.incident.summary}</p>
         </div>
-        <span className="rounded bg-emerald-900/60 px-3 py-1 text-sm font-medium text-emerald-300">
-          {detail.incident.state}
-        </span>
+        <div className="flex items-center gap-3">
+          {detail.incident.state === "POSTMORTEM_READY" && (
+            <a
+              href={`/incidents/${incidentId}/postmortem`}
+              className="rounded bg-indigo-600 px-3 py-1 text-sm font-medium hover:bg-indigo-500"
+            >
+              View Postmortem
+            </a>
+          )}
+          <span className="rounded bg-emerald-900/60 px-3 py-1 text-sm font-medium text-emerald-300">
+            {detail.incident.state}
+          </span>
+        </div>
       </div>
 
       <section className="space-y-3">

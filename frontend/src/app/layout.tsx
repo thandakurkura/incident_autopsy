@@ -21,6 +21,9 @@ export default function RootLayout({
             <Link href="/" className="hover:text-white">
               Live Ops
             </Link>
+            <Link href="/eval" className="hover:text-white">
+              Eval
+            </Link>
           </nav>
         </header>
         <main className="mx-auto max-w-7xl p-6">{children}</main>
