@@ -2,6 +2,16 @@
 
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Legend,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from "recharts";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_BASE || "http://localhost:8000";
 
@@ -13,6 +23,7 @@ interface Hypothesis {
   status: string;
   confidence: number;
   reasoning: string;
+  skeptic_verdict: string | null;
   citations: Array<{ evidence_id: string; excerpt: string }>;
 }
 
@@ -26,6 +37,22 @@ interface ActionItem {
   params: Record<string, unknown>;
 }
 
+interface ShadowMetrics {
+  rps: number;
+  error_rate: number;
+  p95_ms: number;
+  memory_mb: number;
+}
+
+interface ShadowTestItem {
+  id: number;
+  action_id: number;
+  before: ShadowMetrics;
+  after: ShadowMetrics;
+  passed: boolean;
+  created_at: string;
+}
+
 export default function WarRoomPage() {
   const params = useParams<{ id: string }>();
   const incidentId = params.id;
@@ -33,8 +60,11 @@ export default function WarRoomPage() {
     incident: { id: number; service: string; state: string; summary: string };
     hypotheses: Hypothesis[];
     actions: ActionItem[];
+    shadow_tests: ShadowTestItem[];
   } | null>(null);
-  const [events, setEvents] = useState<Array<{ id: number; type: string; actor: string; payload: unknown }>>([]);
+  const [events, setEvents] = useState<
+    Array<{ id: number; type: string; actor: string; payload: unknown }>
+  >([]);
   const [confirmPhrase, setConfirmPhrase] = useState("");
   const [rejectReason, setRejectReason] = useState("Unsafe or incomplete fix");
 
@@ -46,7 +76,7 @@ export default function WarRoomPage() {
   useEffect(() => {
     loadDetail();
     const es = new EventSource(`${API_BASE}/api/incidents/${incidentId}/stream?token=demo-secret`);
-    es.onmessage = (msg) => {
+    const onEvt = (msg: MessageEvent) => {
       try {
         const parsed = JSON.parse(msg.data);
         setEvents((prev) => [...prev, parsed]);
@@ -55,15 +85,10 @@ export default function WarRoomPage() {
         // ignore malformed event
       }
     };
-    es.addEventListener("state_transition", (msg) => {
-      try {
-        const parsed = JSON.parse((msg as MessageEvent).data);
-        setEvents((prev) => [...prev, parsed]);
-        loadDetail();
-      } catch {
-        // ignore
-      }
-    });
+    es.onmessage = onEvt;
+    es.addEventListener("state_transition", onEvt);
+    es.addEventListener("shadow_progress", onEvt);
+    es.addEventListener("injection_detected", onEvt);
     return () => es.close();
   }, [incidentId, loadDetail]);
 
@@ -93,9 +118,36 @@ export default function WarRoomPage() {
   const pendingAction = detail.actions.find(
     (a) => a.status === "proposed" || a.status === "shadow_passed"
   );
+  const latestShadow =
+    detail.shadow_tests.length > 0
+      ? detail.shadow_tests[detail.shadow_tests.length - 1]
+      : null;
+  const injectionFlagged = events.some((ev) => ev.type === "injection_detected");
+
+  const shadowChartData = latestShadow
+    ? [
+        {
+          metric: "Error %",
+          before: Number((latestShadow.before.error_rate * 100).toFixed(2)),
+          after: Number((latestShadow.after.error_rate * 100).toFixed(2)),
+        },
+        {
+          metric: "p95 (ms)",
+          before: latestShadow.before.p95_ms,
+          after: latestShadow.after.p95_ms,
+        },
+      ]
+    : [];
 
   return (
     <div className="space-y-6">
+      {injectionFlagged && (
+        <div className="rounded-lg border border-rose-600 bg-rose-950/60 p-3 text-sm text-rose-200">
+          <strong>Prompt-Injection Telemetry Flag:</strong> Untrusted log/commit content contained
+          an injection attempt. Structural Policy Gate & Shadow Tester remain enforced.
+        </div>
+      )}
+
       <div className="flex items-center justify-between">
         <div>
           <h1 className="text-2xl font-semibold">
@@ -109,16 +161,23 @@ export default function WarRoomPage() {
       </div>
 
       <section className="space-y-3">
-        <h2 className="text-lg font-semibold">Hypotheses (Verified Citations)</h2>
+        <h2 className="text-lg font-semibold">Hypotheses (Verified Citations & Skeptic)</h2>
         {detail.hypotheses.map((h) => (
           <div key={h.id} className="rounded-lg border border-slate-800 bg-slate-900 p-4">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <span className="font-medium">
                 #{h.rank} {h.title} ({h.category})
               </span>
-              <span className="text-xs text-slate-300">
-                {h.status} · {(h.confidence * 100).toFixed(0)}%
-              </span>
+              <div className="flex items-center gap-2 text-xs">
+                {h.skeptic_verdict && (
+                  <span className="rounded bg-indigo-900/70 px-2 py-0.5 text-indigo-200">
+                    Skeptic: {h.skeptic_verdict}
+                  </span>
+                )}
+                <span className="text-slate-300">
+                  {h.status} · {(h.confidence * 100).toFixed(0)}%
+                </span>
+              </div>
             </div>
             <p className="mt-1 text-sm text-slate-300">{h.reasoning}</p>
             <ul className="mt-2 list-disc pl-5 text-xs text-slate-400">
@@ -131,6 +190,36 @@ export default function WarRoomPage() {
           </div>
         ))}
       </section>
+
+      {latestShadow && (
+        <section className="rounded-lg border border-slate-800 bg-slate-900 p-4 space-y-3">
+          <div className="flex items-center justify-between">
+            <h2 className="text-lg font-semibold">Shadow Test Before / After</h2>
+            <span
+              className={`rounded px-2 py-0.5 text-xs ${
+                latestShadow.passed
+                  ? "bg-emerald-900/60 text-emerald-300"
+                  : "bg-red-900/60 text-red-300"
+              }`}
+            >
+              {latestShadow.passed ? "PASSED" : "FAILED"}
+            </span>
+          </div>
+          <div className="h-48 w-full">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={shadowChartData}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+                <XAxis dataKey="metric" stroke="#94a3b8" />
+                <YAxis stroke="#94a3b8" />
+                <Tooltip />
+                <Legend />
+                <Bar dataKey="before" fill="#f59e0b" />
+                <Bar dataKey="after" fill="#10b981" />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </section>
+      )}
 
       {detail.incident.state === "AWAITING_APPROVAL" && pendingAction && (
         <section className="rounded-lg border border-amber-700 bg-slate-900 p-4 space-y-3">

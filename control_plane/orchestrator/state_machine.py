@@ -8,6 +8,7 @@ from sqlalchemy import desc, select
 
 from control_plane.agents.investigator import Investigator
 from control_plane.agents.planner import Planner, compute_action_hash
+from control_plane.agents.skeptic import Skeptic
 from control_plane.config import get_settings
 from control_plane.db.models import (
     ActionRecord,
@@ -33,7 +34,9 @@ from control_plane.schemas import (
     HypothesisStatus,
     IncidentState,
     PolicyVerdict,
+    SkepticVerdict,
 )
+from control_plane.shadow.tester import ShadowTester
 from control_plane.validator.checker import Validator
 from control_plane.verifier.evidence_verifier import EvidenceVerifier
 
@@ -59,13 +62,18 @@ class IncidentStateMachine:
         validator: Validator | None = None,
         executor: Executor | None = None,
         env_controller: EnvController | None = None,
+        shadow_tester: ShadowTester | None = None,
     ) -> None:
         self.database_url = database_url
         self.llm_client = llm_client or LLMClient(database_url=database_url)
         self.investigator = Investigator(llm_client=self.llm_client, database_url=database_url)
+        self.skeptic = Skeptic(llm_client=self.llm_client, database_url=database_url)
         self.planner = Planner(llm_client=self.llm_client, database_url=database_url)
         self.env_controller = env_controller or EnvController(database_url=database_url)
         self.executor = executor or Executor(
+            env_controller=self.env_controller, database_url=database_url
+        )
+        self.shadow_tester = shadow_tester or ShadowTester(
             env_controller=self.env_controller, database_url=database_url
         )
         self.validator = validator or Validator(database_url=database_url)
@@ -348,7 +356,90 @@ class IncidentStateMachine:
 
         if current == IncidentState.SKEPTIC_REVIEW:
             async with session_factory() as session:
+                inc_row = await session.get(IncidentRecord, incident_id)
+                reinvestigate_count = inc_row.reinvestigate_count if inc_row else 0
                 hyp_rows = (
+                    (
+                        await session.execute(
+                            select(HypothesisRecord)
+                            .where(HypothesisRecord.incident_id == incident_id)
+                            .order_by(HypothesisRecord.rank)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                ev_rows = (
+                    (
+                        await session.execute(
+                            select(EvidenceRecord).where(
+                                EvidenceRecord.incident_id == incident_id
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+
+            evidence_map = {e.id: e.content for e in ev_rows}
+            supported_rows = [
+                h for h in hyp_rows if h.status == HypothesisStatus.supported.value
+            ]
+
+            if supported_rows:
+                top_row = supported_rows[0]
+                top_draft = HypothesisDraft(
+                    id=top_row.id.split(":", 1)[-1],
+                    title=top_row.title,
+                    category=HypothesisCategory(top_row.category),
+                    status=HypothesisStatus(top_row.status),
+                    confidence=float(top_row.confidence),
+                    citations=[CitationItem(**c) for c in json.loads(top_row.citations_json)],
+                    refuting_evidence_ids=json.loads(top_row.refuting_ids_json),
+                    reasoning=top_row.reasoning,
+                    suggested_action_type=ActionType(top_row.suggested_action_type),
+                )
+                try:
+                    skeptic_out, _ = await self.skeptic.review(
+                        incident_id=incident_id,
+                        top_hypothesis=top_draft,
+                        evidence=evidence_map,
+                        scenario_id=scenario_id,
+                        step_index=reinvestigate_count,
+                    )
+                    async with db_write_lock:
+                        async with session_factory() as session:
+                            target = await session.get(HypothesisRecord, top_row.id)
+                            if target is not None:
+                                target.skeptic_verdict = skeptic_out.verdict.value
+                                if skeptic_out.verdict == SkepticVerdict.refuted:
+                                    target.status = HypothesisStatus.refuted.value
+                            if skeptic_out.verdict == SkepticVerdict.refuted:
+                                remaining = (
+                                    (
+                                        await session.execute(
+                                            select(HypothesisRecord)
+                                            .where(
+                                                HypothesisRecord.incident_id == incident_id,
+                                                HypothesisRecord.status
+                                                == HypothesisStatus.supported.value,
+                                            )
+                                            .order_by(desc(HypothesisRecord.confidence))
+                                        )
+                                    )
+                                    .scalars()
+                                    .all()
+                                )
+                                for new_rank, rem in enumerate(remaining, start=1):
+                                    rem.rank = new_rank
+                            await session.commit()
+                except Exception as exc:
+                    logger.warning(
+                        "Skeptic review error (continuing with confidence gate): %s", exc
+                    )
+
+            async with session_factory() as session:
+                refreshed = (
                     (
                         await session.execute(
                             select(HypothesisRecord).where(
@@ -359,23 +450,89 @@ class IncidentStateMachine:
                     .scalars()
                     .all()
                 )
+                inc_row = await session.get(IncidentRecord, incident_id)
+                reinvestigate_count = inc_row.reinvestigate_count if inc_row else 1
+
             qualifying = [
                 h
-                for h in hyp_rows
+                for h in refreshed
                 if h.status == HypothesisStatus.supported.value and h.confidence >= 0.5
             ]
-            if not qualifying:
+            if qualifying:
                 return await self._transition(
                     incident_id,
-                    IncidentState.ESCALATED,
+                    IncidentState.PLANNING,
                     actor="skeptic",
-                    reason="No supported hypothesis with confidence >= 0.5",
+                    reason="Top hypothesis upheld for planning",
                 )
+
+            if reinvestigate_count < 1:
+                async with db_write_lock:
+                    async with session_factory() as session:
+                        inc_row = await session.get(IncidentRecord, incident_id)
+                        if inc_row is not None:
+                            inc_row.reinvestigate_count += 1
+                        await session.commit()
+                bounded_inv = Investigator(
+                    llm_client=self.llm_client,
+                    database_url=self.database_url,
+                    max_tool_calls=3,
+                )
+                try:
+                    re_verified, _, _ = await bounded_inv.investigate(
+                        incident_id=incident_id,
+                        service=service,
+                        summary=summary,
+                        scenario_id=scenario_id,
+                    )
+                    async with db_write_lock:
+                        async with session_factory() as session:
+                            for idx, hyp in enumerate(re_verified, start=1):
+                                hyp_pk = f"{incident_id}:{hyp.id}"
+                                existing = await session.get(HypothesisRecord, hyp_pk)
+                                citations_json = json.dumps(
+                                    [c.model_dump() for c in hyp.citations]
+                                )
+                                refuting_json = json.dumps(hyp.refuting_evidence_ids)
+                                if existing is None:
+                                    session.add(
+                                        HypothesisRecord(
+                                            id=hyp_pk,
+                                            incident_id=incident_id,
+                                            rank=idx,
+                                            title=hyp.title,
+                                            category=hyp.category.value,
+                                            status=hyp.status.value,
+                                            confidence=hyp.confidence,
+                                            citations_json=citations_json,
+                                            refuting_ids_json=refuting_json,
+                                            reasoning=hyp.reasoning,
+                                            suggested_action_type=hyp.suggested_action_type.value,
+                                            skeptic_verdict=None,
+                                        )
+                                    )
+                                else:
+                                    existing.rank = idx
+                                    existing.status = hyp.status.value
+                                    existing.confidence = hyp.confidence
+                                    existing.citations_json = citations_json
+                                    existing.refuting_ids_json = refuting_json
+                                    existing.reasoning = hyp.reasoning
+                            await session.commit()
+                    return await self._transition(
+                        incident_id,
+                        IncidentState.VERIFYING,
+                        actor="skeptic",
+                        reason="Bounded re-investigation (3 tool calls) triggered",
+                    )
+                except Exception:
+                    pass
+
             return await self._transition(
                 incident_id,
-                IncidentState.PLANNING,
+                IncidentState.ESCALATED,
                 actor="skeptic",
-                reason="Top hypothesis upheld for planning",
+                reason="No supported hypothesis with confidence >= 0.5 after Skeptic review",
             )
 
         if current == IncidentState.PLANNING:
@@ -501,11 +658,80 @@ class IncidentStateMachine:
             )
 
         if current == IncidentState.SHADOW_TESTING:
+            async with session_factory() as session:
+                action = (
+                    (
+                        await session.execute(
+                            select(ActionRecord)
+                            .where(
+                                ActionRecord.incident_id == incident_id,
+                                ActionRecord.status == "proposed",
+                            )
+                            .order_by(desc(ActionRecord.id))
+                            .limit(1)
+                        )
+                    )
+                    .scalars()
+                    .first()
+                )
+            if action is None:
+                return await self._transition(
+                    incident_id,
+                    IncidentState.ESCALATED,
+                    actor="shadow_tester",
+                    reason="No proposed action available for shadow testing",
+                )
+
+            params = json.loads(action.params_json)
+            proposal = ActionProposal(
+                action_type=ActionType(action.type),
+                service=str(params.get("service", service)),
+                target_version=params.get("target_version"),
+                replicas=params.get("replicas"),
+                config_key=params.get("config_key"),
+                config_value=params.get("config_value"),
+                reason=params.get("reason"),
+                rationale=str(params.get("rationale", "")),
+                expected_effect=str(params.get("expected_effect", "")),
+                rollback_plan=str(params.get("rollback_plan", "")),
+            )
+            shadow_result = await self.shadow_tester.run_shadow_test(
+                incident_id=incident_id,
+                action_id=action.id,
+                proposal=proposal,
+            )
+            if shadow_result.passed:
+                return await self._transition(
+                    incident_id,
+                    IncidentState.AWAITING_APPROVAL,
+                    actor="shadow_tester",
+                    reason=shadow_result.reason,
+                )
+
+            async with db_write_lock:
+                async with session_factory() as session:
+                    inc_row = await session.get(IncidentRecord, incident_id)
+                    if inc_row is not None:
+                        inc_row.attempt_count += 1
+                        hashes = json.loads(inc_row.tried_action_hashes_json)
+                        if action.action_hash not in hashes:
+                            hashes.append(action.action_hash)
+                        inc_row.tried_action_hashes_json = json.dumps(hashes)
+                        new_attempts = inc_row.attempt_count
+                    else:
+                        new_attempts = MAX_REMEDIATION_ATTEMPTS
+                    await session.commit()
+
+            next_state = (
+                IncidentState.ESCALATED
+                if new_attempts >= MAX_REMEDIATION_ATTEMPTS
+                else IncidentState.PLANNING
+            )
             return await self._transition(
                 incident_id,
-                IncidentState.AWAITING_APPROVAL,
+                next_state,
                 actor="shadow_tester",
-                reason="Awaiting human approval",
+                reason=shadow_result.reason,
             )
 
         if current == IncidentState.AWAITING_APPROVAL:

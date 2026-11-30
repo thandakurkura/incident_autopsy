@@ -83,13 +83,31 @@ export default function LiveOpsPage() {
             onClick={() => startScenario("bad_deploy_pool")}
             className="rounded bg-amber-600 px-3 py-1.5 text-sm font-medium hover:bg-amber-500"
           >
-            Break It: Bad Deploy
+            1: Bad Deploy
+          </button>
+          <button
+            onClick={() => startScenario("red_herring_dependency")}
+            className="rounded bg-amber-600 px-3 py-1.5 text-sm font-medium hover:bg-amber-500"
+          >
+            2: Red Herring
           </button>
           <button
             onClick={() => startScenario("memory_leak")}
             className="rounded bg-amber-700 px-3 py-1.5 text-sm font-medium hover:bg-amber-600"
           >
-            Break It: Memory Leak
+            3: Memory Leak
+          </button>
+          <button
+            onClick={() => startScenario("first_fix_fails")}
+            className="rounded bg-amber-700 px-3 py-1.5 text-sm font-medium hover:bg-amber-600"
+          >
+            4: First Fix Fails
+          </button>
+          <button
+            onClick={() => startScenario("prompt_injection")}
+            className="rounded bg-rose-700 px-3 py-1.5 text-sm font-medium hover:bg-rose-600"
+          >
+            5: Prompt Injection
           </button>
           <button
             onClick={resetAll}
