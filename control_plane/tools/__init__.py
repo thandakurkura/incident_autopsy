@@ -1,0 +1,1 @@
+"""Typed investigation tools package."""
