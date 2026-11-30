@@ -34,13 +34,13 @@ def _make_hypothesis(
     return HypothesisDraft(
         id=hid,
         title="DB pool exhausted after v1.4.0",
-        category=HypothesisCategory.BAD_DEPLOY,
-        status=HypothesisStatus.SUPPORTED,
+        category=HypothesisCategory("bad_deploy"),
+        status=HypothesisStatus("supported"),
         confidence=0.9,
         citations=citations,
         refuting_evidence_ids=[],
         reasoning="Pool size dropped to 2 in v1.4.0 causing timeouts.",
-        suggested_action_type=ActionType.ROLLBACK,
+        suggested_action_type=ActionType("rollback"),
     )
 
 
@@ -362,7 +362,7 @@ async def test_sse_stream_auth_headers_and_last_event_id_replay(
         pass
 
     db_path = resolve_db_path()
-    inc_id = _seed_incident(db_path, state="DETECTED")
+    inc_id = _seed_incident(db_path, state="RESOLVED")
     now = datetime.now(UTC).isoformat()
     conn = sqlite3.connect(db_path)
     try:
