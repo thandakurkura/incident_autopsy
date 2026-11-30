@@ -1,5 +1,8 @@
 """Configuration settings loaded from environment variables."""
 
+import os
+
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -26,6 +29,13 @@ class Settings(BaseSettings):
     ledger_db_url: str = "http://localhost:8003"
     loadgen_url: str = "http://localhost:8004"
     payment_shadow_url: str = "http://localhost:8005"
+
+    @model_validator(mode="after")
+    def _default_offline_replay(self) -> "Settings":
+        os.makedirs("data", exist_ok=True)
+        if not self.gemini_api_key.strip():
+            self.replay_mode = True
+        return self
 
 
 def get_settings() -> Settings:

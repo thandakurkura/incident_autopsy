@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 
-const API_BASE = process.env.NEXT_PUBLIC_API_BASE || "http://localhost:8000";
+const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "";
 
 interface ServiceHealth {
   name: string;
@@ -165,7 +165,7 @@ export default function LiveOpsPage() {
             {incidents.map((inc) => (
               <Link
                 key={inc.id}
-                href={`/incidents/${inc.id}`}
+                href={`/incident?id=${inc.id}`}
                 className="flex items-center justify-between rounded border border-slate-800 bg-slate-950/60 p-3 hover:border-emerald-500"
               >
                 <div>

@@ -4,10 +4,12 @@ import asyncio
 import json
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy import desc, select
 
@@ -741,3 +743,8 @@ async def api_eval_results(
         rows = (await session.execute(select(EvalRunRecord))).scalars().all()
     parsed = [json.loads(r.metrics_json) for r in rows]
     return {"runs": parsed, "summary": {}}
+
+
+_FRONTEND_OUT = Path(__file__).resolve().parent.parent / "frontend" / "out"
+if _FRONTEND_OUT.is_dir():
+    app.mount("/", StaticFiles(directory=str(_FRONTEND_OUT), html=True), name="frontend")

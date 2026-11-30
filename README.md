@@ -19,7 +19,19 @@ flowchart LR
   UI["Next.js Dashboard (:3000)"] -->|REST + SSE| CP
 ```
 
-## Quickstart (Zero-Docker Local Setup)
+## Quickstart (Single-Port Embarko / Cloud Entrypoint)
+
+1. **Install Python dependencies:**
+   ```bash
+   pip install -e ".[dev]"
+   ```
+2. **Start the full stack on a single port (`$PORT`, default `8000`):**
+   ```bash
+   python start.py
+   ```
+   This launches the 5 internal simulated services on `127.0.0.1:8001-8005`, mounts the prebuilt static dashboard (`frontend/out/`), and serves both UI and API on `http://0.0.0.0:$PORT` (defaulting to `REPLAY_MODE=1` when `GEMINI_API_KEY` is unset).
+
+## Quickstart (Local Multi-Terminal Dev)
 
 1. **Install Python dependencies:**
    ```bash
@@ -30,7 +42,7 @@ flowchart LR
    ```bash
    python scripts/dev_up.py
    ```
-3. **Start the Next.js dashboard (port `3000`):**
+3. **Start the Next.js dev server (port `3000`):**
    ```bash
    cd frontend && npm install && npm run dev
    ```

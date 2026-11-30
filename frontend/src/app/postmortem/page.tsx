@@ -1,19 +1,23 @@
 "use client";
 
-import { useParams } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useSearchParams } from "next/navigation";
+import { Suspense, useEffect, useState } from "react";
 import ReactMarkdown from "react-markdown";
 
-const API_BASE = process.env.NEXT_PUBLIC_API_BASE || "http://localhost:8000";
+const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "";
 
-export default function PostmortemPage() {
-  const params = useParams<{ id: string }>();
-  const incidentId = params.id;
+function PostmortemContent() {
+  const searchParams = useSearchParams();
+  const incidentId = searchParams.get("id") || "";
   const [markdown, setMarkdown] = useState<string>("");
   const [status, setStatus] = useState<string>("Loading postmortem...");
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
+    if (!incidentId) {
+      setStatus("Missing incident id.");
+      return;
+    }
     fetch(`${API_BASE}/api/incidents/${incidentId}/postmortem`)
       .then(async (res) => {
         if (!res.ok) {
@@ -75,5 +79,13 @@ export default function PostmortemPage() {
         </article>
       )}
     </div>
+  );
+}
+
+export default function PostmortemPage() {
+  return (
+    <Suspense fallback={<p className="text-sm text-slate-400">Loading postmortem...</p>}>
+      <PostmortemContent />
+    </Suspense>
   );
 }

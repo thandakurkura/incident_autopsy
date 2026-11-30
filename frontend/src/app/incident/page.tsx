@@ -1,7 +1,7 @@
 "use client";
 
-import { useParams } from "next/navigation";
-import { useCallback, useEffect, useState } from "react";
+import { useSearchParams } from "next/navigation";
+import { Suspense, useCallback, useEffect, useState } from "react";
 import {
   Bar,
   BarChart,
@@ -13,7 +13,7 @@ import {
   YAxis,
 } from "recharts";
 
-const API_BASE = process.env.NEXT_PUBLIC_API_BASE || "http://localhost:8000";
+const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "";
 
 interface Hypothesis {
   id: string;
@@ -53,9 +53,9 @@ interface ShadowTestItem {
   created_at: string;
 }
 
-export default function WarRoomPage() {
-  const params = useParams<{ id: string }>();
-  const incidentId = params.id;
+function WarRoomContent() {
+  const searchParams = useSearchParams();
+  const incidentId = searchParams.get("id") || "";
   const [detail, setDetail] = useState<{
     incident: { id: number; service: string; state: string; summary: string };
     hypotheses: Hypothesis[];
@@ -69,11 +69,13 @@ export default function WarRoomPage() {
   const [rejectReason, setRejectReason] = useState("Unsafe or incomplete fix");
 
   const loadDetail = useCallback(async () => {
+    if (!incidentId) return;
     const res = await fetch(`${API_BASE}/api/incidents/${incidentId}`);
     if (res.ok) setDetail(await res.json());
   }, [incidentId]);
 
   useEffect(() => {
+    if (!incidentId) return;
     loadDetail();
     const es = new EventSource(`${API_BASE}/api/incidents/${incidentId}/stream?token=demo-secret`);
     const onEvt = (msg: MessageEvent) => {
@@ -113,6 +115,7 @@ export default function WarRoomPage() {
     loadDetail();
   };
 
+  if (!incidentId) return <p className="text-sm text-slate-400">Missing incident id.</p>;
   if (!detail) return <p className="text-sm text-slate-400">Loading incident #{incidentId}...</p>;
 
   const pendingAction = detail.actions.find(
@@ -158,7 +161,7 @@ export default function WarRoomPage() {
         <div className="flex items-center gap-3">
           {detail.incident.state === "POSTMORTEM_READY" && (
             <a
-              href={`/incidents/${incidentId}/postmortem`}
+              href={`/postmortem?id=${incidentId}`}
               className="rounded bg-indigo-600 px-3 py-1 text-sm font-medium hover:bg-indigo-500"
             >
               View Postmortem
@@ -281,5 +284,13 @@ export default function WarRoomPage() {
         </div>
       </section>
     </div>
+  );
+}
+
+export default function IncidentPage() {
+  return (
+    <Suspense fallback={<p className="text-sm text-slate-400">Loading incident...</p>}>
+      <WarRoomContent />
+    </Suspense>
   );
 }
