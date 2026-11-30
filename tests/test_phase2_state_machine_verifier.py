@@ -226,7 +226,7 @@ async def test_state_machine_persists_events_and_resumes_active(
 
     db_path = resolve_db_path()
     active_id = _seed_incident(db_path, service="payment-api", state="DETECTED")
-    terminal_id = _seed_incident(db_path, service="fraud-svc", state="RESOLVED")
+    terminal_id = _seed_incident(db_path, service="fraud-svc", state="POSTMORTEM_READY")
 
     sm = IncidentStateMachine()
     resumed = await sm.resume_active_incidents()
@@ -361,7 +361,7 @@ async def test_sse_stream_auth_headers_and_last_event_id_replay(
         pass
 
     db_path = resolve_db_path()
-    inc_id = _seed_incident(db_path, state="RESOLVED")
+    inc_id = _seed_incident(db_path, state="POSTMORTEM_READY")
     now = datetime.now(UTC).isoformat()
     conn = sqlite3.connect(db_path)
     try:
