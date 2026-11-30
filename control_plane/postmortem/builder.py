@@ -1,6 +1,5 @@
 """Deterministic + LLM Postmortem Builder (docs/prd.md Section 4.4)."""
 
-import json
 from datetime import UTC, datetime
 
 from sqlalchemy import select

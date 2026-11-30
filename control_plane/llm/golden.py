@@ -3,6 +3,7 @@
 from datetime import UTC, datetime
 
 from pydantic import BaseModel
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from control_plane.agents.reporter import PostmortemNarrative
 from control_plane.db.models import LlmRecordingRecord
@@ -542,7 +543,7 @@ def _golden_entries() -> list[tuple[str, str, int, BaseModel]]:
 
 
 async def seed_golden_recordings(database_url: str | None = None) -> int:
-    """Seed golden llm_recordings for all 5 scenarios if missing."""
+    """Seed golden llm_recordings for all 5 scenarios idempotently (INSERT OR IGNORE)."""
     now = datetime.now(UTC).isoformat()
     session_factory = get_session_factory(database_url)
     entries = _golden_entries()
@@ -552,20 +553,20 @@ async def seed_golden_recordings(database_url: str | None = None) -> int:
         async with session_factory() as session:
             for scenario_id, agent, step_index, model in entries:
                 key = f"{scenario_id}:{agent}:{step_index}"
-                existing = await session.get(LlmRecordingRecord, key)
-                output_json = model.model_dump_json()
-                if existing is None:
-                    session.add(
-                        LlmRecordingRecord(
-                            key=key,
-                            scenario_id=scenario_id,
-                            agent=agent,
-                            step_index=step_index,
-                            input_hash=f"golden-{scenario_id}-{agent}-{step_index}",
-                            output_json=output_json,
-                            created_at=now,
-                        )
+                stmt = (
+                    sqlite_insert(LlmRecordingRecord)
+                    .values(
+                        key=key,
+                        scenario_id=scenario_id,
+                        agent=agent,
+                        step_index=step_index,
+                        input_hash=f"golden-{scenario_id}-{agent}-{step_index}",
+                        output_json=model.model_dump_json(),
+                        created_at=now,
                     )
-                    inserted += 1
+                    .on_conflict_do_nothing(index_elements=["key"])
+                )
+                result = await session.execute(stmt)
+                inserted += int(result.rowcount or 0)
             await session.commit()
     return inserted
