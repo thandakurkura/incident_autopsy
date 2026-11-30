@@ -228,8 +228,20 @@ class IncidentStateMachine:
             )
 
         if current == IncidentState.INVESTIGATING:
+            async with session_factory() as session:
+                inc_row = await session.get(IncidentRecord, incident_id)
+                reinvestigate_count = inc_row.reinvestigate_count if inc_row else 0
+            investigator = (
+                Investigator(
+                    llm_client=self.llm_client,
+                    database_url=self.database_url,
+                    max_tool_calls=3,
+                )
+                if reinvestigate_count > 0
+                else self.investigator
+            )
             try:
-                verified, _evidence, inv_out = await self.investigator.investigate(
+                verified, _evidence, inv_out = await investigator.investigate(
                     incident_id=incident_id,
                     service=service,
                     summary=summary,
@@ -473,60 +485,12 @@ class IncidentStateMachine:
                         if inc_row is not None:
                             inc_row.reinvestigate_count += 1
                         await session.commit()
-                bounded_inv = Investigator(
-                    llm_client=self.llm_client,
-                    database_url=self.database_url,
-                    max_tool_calls=3,
+                return await self._transition(
+                    incident_id,
+                    IncidentState.INVESTIGATING,
+                    actor="skeptic",
+                    reason="Bounded re-investigation (max 3 tool calls) triggered",
                 )
-                try:
-                    re_verified, _, _ = await bounded_inv.investigate(
-                        incident_id=incident_id,
-                        service=service,
-                        summary=summary,
-                        scenario_id=scenario_id,
-                    )
-                    async with db_write_lock:
-                        async with session_factory() as session:
-                            for idx, hyp in enumerate(re_verified, start=1):
-                                hyp_pk = f"{incident_id}:{hyp.id}"
-                                existing = await session.get(HypothesisRecord, hyp_pk)
-                                citations_json = json.dumps(
-                                    [c.model_dump() for c in hyp.citations]
-                                )
-                                refuting_json = json.dumps(hyp.refuting_evidence_ids)
-                                if existing is None:
-                                    session.add(
-                                        HypothesisRecord(
-                                            id=hyp_pk,
-                                            incident_id=incident_id,
-                                            rank=idx,
-                                            title=hyp.title,
-                                            category=hyp.category.value,
-                                            status=hyp.status.value,
-                                            confidence=hyp.confidence,
-                                            citations_json=citations_json,
-                                            refuting_ids_json=refuting_json,
-                                            reasoning=hyp.reasoning,
-                                            suggested_action_type=hyp.suggested_action_type.value,
-                                            skeptic_verdict=None,
-                                        )
-                                    )
-                                else:
-                                    existing.rank = idx
-                                    existing.status = hyp.status.value
-                                    existing.confidence = hyp.confidence
-                                    existing.citations_json = citations_json
-                                    existing.refuting_ids_json = refuting_json
-                                    existing.reasoning = hyp.reasoning
-                            await session.commit()
-                    return await self._transition(
-                        incident_id,
-                        IncidentState.VERIFYING,
-                        actor="skeptic",
-                        reason="Bounded re-investigation (3 tool calls) triggered",
-                    )
-                except Exception:
-                    pass
 
             return await self._transition(
                 incident_id,

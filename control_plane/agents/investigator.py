@@ -44,29 +44,18 @@ class Investigator:
     async def gather_evidence(self, incident_id: int, service: str) -> dict[str, str]:
         """Execute up to max_tool_calls typed tools to collect evidence."""
         evidence: dict[str, str] = {}
-        calls = 0
-
-        async def _collect(coro) -> None:
-            nonlocal calls
-            if calls >= self.max_tool_calls:
-                return
-            calls += 1
-            evidence.update(await coro)
-
-        await _collect(
-            query_metrics(incident_id, service, "error_rate", 60, self.database_url)
-        )
-        await _collect(
-            query_metrics(incident_id, service, "p95_ms", 60, self.database_url)
-        )
-        await _collect(
-            query_metrics(incident_id, service, "memory_mb", 60, self.database_url)
-        )
-        await _collect(search_logs(incident_id, service, None, 30, self.database_url))
-        await _collect(get_recent_deployments(incident_id, service, 5, self.database_url))
-        await _collect(get_dependency_health(incident_id, service, self.database_url))
-        await _collect(get_runbook(incident_id, "db_pool_exhaustion", self.database_url))
-        await _collect(get_runbook(incident_id, "memory_leak", self.database_url))
+        tool_calls = [
+            (query_metrics, (incident_id, service, "error_rate", 60, self.database_url)),
+            (query_metrics, (incident_id, service, "p95_ms", 60, self.database_url)),
+            (query_metrics, (incident_id, service, "memory_mb", 60, self.database_url)),
+            (search_logs, (incident_id, service, None, 30, self.database_url)),
+            (get_recent_deployments, (incident_id, service, 5, self.database_url)),
+            (get_dependency_health, (incident_id, service, self.database_url)),
+            (get_runbook, (incident_id, "db_pool_exhaustion", self.database_url)),
+            (get_runbook, (incident_id, "memory_leak", self.database_url)),
+        ]
+        for fn, args in tool_calls[: self.max_tool_calls]:
+            evidence.update(await fn(*args))
         return evidence
 
     @staticmethod

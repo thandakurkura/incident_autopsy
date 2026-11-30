@@ -210,10 +210,35 @@ async def start_scenario(scenario_id: str, database_url: str | None = None) -> d
             )
 
         elif scenario_id == "red_herring_dependency":
+            older_ts = (datetime.now(UTC) - timedelta(minutes=60)).isoformat()
             backdated_ts = (datetime.now(UTC) - timedelta(minutes=7)).isoformat()
             session_factory = get_session_factory(database_url)
             async with db_write_lock:
                 async with session_factory() as session:
+                    baseline_dep = (
+                        await session.execute(
+                            select(DeploymentRecord).where(
+                                DeploymentRecord.service == "payment-api",
+                                DeploymentRecord.version == "v1.3.2",
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    if baseline_dep is not None:
+                        baseline_dep.ts = older_ts
+                    else:
+                        session.add(
+                            DeploymentRecord(
+                                service="payment-api",
+                                version="v1.3.2",
+                                ts=older_ts,
+                                author="sre-bot",
+                                commit_msg="Baseline healthy release with DB_POOL_SIZE=20",
+                                config_diff_json=json.dumps(
+                                    {"DB_POOL_SIZE": {"old": 20, "new": 20}}
+                                ),
+                                config_bundle_json=json.dumps(HEALTHY_PAYMENT_ENV),
+                            )
+                        )
                     session.add(
                         DeploymentRecord(
                             service="payment-api",
